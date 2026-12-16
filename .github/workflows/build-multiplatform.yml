@@ -90,8 +90,9 @@ jobs:
         shell: pwsh
         run: |
           copy ".\windows\packaging\exe\ChineseSimplified.isl" "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
-          dart pub global activate fastforge
-          fastforge package --platform windows --targets exe
+          # flutter-action 只保证 flutter 在 PATH，dart 未必在；统一用 flutter 驱动，避免 dart: not recognized
+          flutter pub global activate fastforge
+          flutter pub global run fastforge package --platform windows --targets exe
 
       - name: 整理产物（exe + zip）
         shell: pwsh
@@ -298,8 +299,11 @@ jobs:
 
       - name: 安装 fastforge
         run: |
-          dart pub global activate fastforge
+          # 手动装的 Flutter 只把 /opt/flutter/bin 加入了 PATH，dart 在 dart-sdk/bin 下，
+          # 用 flutter 驱动 pub global activate，避免依赖 dart 命令
+          flutter pub global activate fastforge
           echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          "$HOME/.pub-cache/bin/fastforge" --version
 
       - name: 获取依赖并构建 release
         working-directory: source
