@@ -83,18 +83,9 @@ jobs:
           channel: stable
           flutter-version: 3.50.3
           cache: true
-
-      - name: 安装 fastforge（原生二进制）
-        shell: pwsh
-        run: |
-          iwr https://fastforge.dev/install.ps1 | iex
-          # PATH 兜底：显式把安装目录写入 GITHUB_PATH，防止安装脚本未自动处理
-          $ffBin = "$env:USERPROFILE\.fastforge\bin"
-          if (Test-Path $ffBin) {
-            Add-Content -Path $env:GITHUB_PATH -Value $ffBin
-          } else {
-            Write-Warning "未找到 $ffBin，安装脚本可能使用了其他路径"
-          }
+          # 只缓存 SDK、不缓存 pub 依赖：损坏的全局包 shim 被 pub-cache 恢复后会反复报
+          # "Could not find bin\fastforge.dart"，关闭它确保每次都是干净的 pub 环境
+          pub-cache: false
 
       - name: 安装中文语言包并打 exe 包
         working-directory: source
@@ -108,8 +99,16 @@ jobs:
           flutter --version
           dart --version
           copy ".\windows\packaging\exe\ChineseSimplified.isl" "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
-          fastforge --version
-          fastforge package --platform windows --targets exe
+          # 1) 清掉任何残留的 fastforge shim（Windows 上 shim 生成失败会留下坏状态）
+          dart pub global deactivate fastforge 2>$null
+          # 2) 激活：即便 shim 生成阶段报错（包其实已装好），也不让它中断流程
+          #    用 cmd /c 隔离退出码，避免 PWsh 因外部命令非 0 直接终止
+          cmd /c "dart pub global activate fastforge"
+          Write-Host "activate exit code = $LASTEXITCODE"
+          dart pub global list
+          # 3) 用 global run 直接执行包入口 bin/main.dart，绕开损坏的 shim
+          dart pub global run fastforge package --platform windows --targets exe
+          if ($LASTEXITCODE -ne 0) { throw "fastforge package 失败, exit=$LASTEXITCODE" }
 
       - name: 整理产物（exe + zip）
         shell: pwsh
@@ -326,18 +325,16 @@ jobs:
           /opt/flutter/bin/flutter --version
           /opt/flutter/bin/flutter config --enable-linux-desktop
 
-      - name: 安装 fastforge（原生二进制）
+      - name: 安装 fastforge
         shell: bash
         run: |
-          curl -fsSL https://fastforge.dev/install.sh | sh
-          # PATH 兜底：显式把安装目录写入 GITHUB_PATH
-          if [ -d "$HOME/.fastforge/bin" ]; then
-            echo "$HOME/.fastforge/bin" >> "$GITHUB_PATH"
-          else
-            echo "::warning::未找到 $HOME/.fastforge/bin，安装脚本可能使用了其他路径"
-          fi
-          export PATH="$HOME/.fastforge/bin:$PATH"
-          fastforge --version
+          # 确保 dart 在 PATH（手动 clone 的 Flutter，dart 位于 cache/dart-sdk/bin）
+          export PATH="/opt/flutter/bin:/opt/flutter/bin/cache/dart-sdk/bin:$PATH"
+          dart --version
+          # flutter pub global activate 有入口解析 bug，改用 dart pub global
+          dart pub global activate fastforge
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          "$HOME/.pub-cache/bin/fastforge" --version
 
       - name: 获取依赖并构建 release
         working-directory: source
