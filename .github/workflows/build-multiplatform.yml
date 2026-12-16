@@ -84,6 +84,18 @@ jobs:
           flutter-version: 3.50.3
           cache: true
 
+      - name: 安装 fastforge（原生二进制）
+        shell: pwsh
+        run: |
+          iwr https://fastforge.dev/install.ps1 | iex
+          # PATH 兜底：显式把安装目录写入 GITHUB_PATH，防止安装脚本未自动处理
+          $ffBin = "$env:USERPROFILE\.fastforge\bin"
+          if (Test-Path $ffBin) {
+            Add-Content -Path $env:GITHUB_PATH -Value $ffBin
+          } else {
+            Write-Warning "未找到 $ffBin，安装脚本可能使用了其他路径"
+          }
+
       - name: 安装中文语言包并打 exe 包
         working-directory: source
         shell: pwsh
@@ -94,9 +106,10 @@ jobs:
           }
           Write-Host "FLUTTER_ROOT=$env:FLUTTER_ROOT"
           flutter --version
+          dart --version
           copy ".\windows\packaging\exe\ChineseSimplified.isl" "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
-          flutter pub global activate fastforge
-          flutter pub global run fastforge package --platform windows --targets exe
+          fastforge --version
+          fastforge package --platform windows --targets exe
 
       - name: 整理产物（exe + zip）
         shell: pwsh
@@ -313,13 +326,18 @@ jobs:
           /opt/flutter/bin/flutter --version
           /opt/flutter/bin/flutter config --enable-linux-desktop
 
-      - name: 安装 fastforge
+      - name: 安装 fastforge（原生二进制）
+        shell: bash
         run: |
-          # 手动装的 Flutter 只把 /opt/flutter/bin 加入了 PATH，dart 在 dart-sdk/bin 下，
-          # 用 flutter 驱动 pub global activate，避免依赖 dart 命令
-          flutter pub global activate fastforge
-          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
-          "$HOME/.pub-cache/bin/fastforge" --version
+          curl -fsSL https://fastforge.dev/install.sh | sh
+          # PATH 兜底：显式把安装目录写入 GITHUB_PATH
+          if [ -d "$HOME/.fastforge/bin" ]; then
+            echo "$HOME/.fastforge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::未找到 $HOME/.fastforge/bin，安装脚本可能使用了其他路径"
+          fi
+          export PATH="$HOME/.fastforge/bin:$PATH"
+          fastforge --version
 
       - name: 获取依赖并构建 release
         working-directory: source
