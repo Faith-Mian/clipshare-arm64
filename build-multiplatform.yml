@@ -83,6 +83,9 @@ jobs:
           channel: stable
           flutter-version: 3.50.3
           cache: true
+          # 只缓存 SDK、不缓存 pub 依赖：损坏的全局包 shim 被 pub-cache 恢复后会反复报
+          # "Could not find bin\fastforge.dart"，关闭它确保每次都是干净的 pub 环境
+          pub-cache: false
 
       - name: 安装中文语言包并打 exe 包
         working-directory: source
@@ -96,9 +99,31 @@ jobs:
           flutter --version
           dart --version
           copy ".\windows\packaging\exe\ChineseSimplified.isl" "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
-          # flutter pub global activate 有入口解析 bug（找不到 bin\fastforge.dart），改用 dart pub global
-          dart pub global activate fastforge
-          dart pub global run fastforge package --platform windows --targets exe
+
+          # 激活 fastforge（包装到 pub cache）。activate 末尾 "update packages" 在 Windows 上
+          # 常报 "Could not find bin\fastforge.dart" 并返回非 0，但包本身已装好，用 cmd /c 隔离退出码。
+          dart pub global deactivate fastforge 2>$null
+          cmd /c "dart pub global activate fastforge"
+          Write-Host "activate exit code = $LASTEXITCODE"
+
+          # 关键：`pub global run fastforge` 在 Windows 上会把 executable 名错误解析成
+          # bin\fastforge.dart（实际是 bin/main.dart）而失败。改为直接运行 activate 时
+          # 编译好的 snapshot —— 这正是 pub global run 背后执行的东西，但绕开了坏映射。
+          # PUB_CACHE 在 Windows runner 上通常位于 APPDATA 或 LOCALAPPDATA，两处都找
+          $snap = $null
+          foreach ($base in @(
+              "$env:APPDATA\Pub\Cache\global_packages\fastforge\bin",
+              "$env:LOCALAPPDATA\Pub\Cache\global_packages\fastforge\bin",
+              "$env:USERPROFILE\AppData\Roaming\Pub\Cache\global_packages\fastforge\bin"
+            )) {
+            $candidate = Get-ChildItem -Path $base -Filter "main.dart-*.snapshot" -ErrorAction SilentlyContinue |
+              Sort-Object Name -Descending | Select-Object -First 1
+            if ($candidate) { $snap = $candidate; break }
+          }
+          if (-not $snap) { throw "未找到 fastforge 的 snapshot，激活可能失败" }
+          Write-Host "fastforge snapshot: $($snap.FullName)"
+          dart "$($snap.FullName)" package --platform windows --targets exe
+          if ($LASTEXITCODE -ne 0) { throw "fastforge package 失败, exit=$LASTEXITCODE" }
 
       - name: 整理产物（exe + zip）
         shell: pwsh
@@ -321,10 +346,13 @@ jobs:
           # 确保 dart 在 PATH（手动 clone 的 Flutter，dart 位于 cache/dart-sdk/bin）
           export PATH="/opt/flutter/bin:/opt/flutter/bin/cache/dart-sdk/bin:$PATH"
           dart --version
-          # flutter pub global activate 有入口解析 bug，改用 dart pub global
-          dart pub global activate fastforge
-          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
-          "$HOME/.pub-cache/bin/fastforge" --version
+          # pub global activate 末尾偶发 "Could not find bin\fastforge.dart" 返回非 0，但包已装好
+          dart pub global activate fastforge || true
+          # 用 activate 编译出的 snapshot 自检，绕开 executable 名解析问题
+          snap=$(ls "$HOME/.pub-cache/global_packages/fastforge/bin"/main.dart-*.snapshot 2>/dev/null | head -1)
+          [ -n "$snap" ] || { echo "未找到 fastforge snapshot"; exit 1; }
+          echo "FF_SNAPSHOT=$snap" >> "$GITHUB_ENV"
+          dart "$snap" --version
 
       - name: 获取依赖并构建 release
         working-directory: source
@@ -337,7 +365,7 @@ jobs:
         working-directory: source
         shell: bash
         run: |
-          fastforge package --platform linux --targets deb,rpm
+          dart "$FF_SNAPSHOT" package --platform linux --targets deb,rpm
           mkdir -p ../output
           find dist -name "*.deb" -exec cp {} ../output/ \;
           find dist -name "*.rpm" -exec cp {} ../output/ \;
