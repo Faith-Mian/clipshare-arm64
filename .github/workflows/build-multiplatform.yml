@@ -83,14 +83,18 @@ jobs:
           channel: stable
           flutter-version: 3.50.3
           cache: true
-          cache-path: source
 
       - name: 安装中文语言包并打 exe 包
         working-directory: source
         shell: pwsh
         run: |
+          # PATH 兜底：用 flutter-action 暴露的 FLUTTER_ROOT 显式定位 flutter/dart
+          if ($env:FLUTTER_ROOT) {
+            $env:PATH = "$env:FLUTTER_ROOT\bin;$env:FLUTTER_ROOT\bin\cache\dart-sdk\bin;$env:PATH"
+          }
+          Write-Host "FLUTTER_ROOT=$env:FLUTTER_ROOT"
+          flutter --version
           copy ".\windows\packaging\exe\ChineseSimplified.isl" "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
-          # flutter-action 只保证 flutter 在 PATH，dart 未必在；统一用 flutter 驱动，避免 dart: not recognized
           flutter pub global activate fastforge
           flutter pub global run fastforge package --platform windows --targets exe
 
@@ -146,7 +150,6 @@ jobs:
           channel: stable
           flutter-version: 3.50.3
           cache: true
-          cache-path: source
 
       - name: 配置 Android 签名
         working-directory: source
@@ -176,7 +179,14 @@ jobs:
 
       - name: 获取依赖
         working-directory: source
-        run: flutter pub get
+        shell: bash
+        run: |
+          # PATH 兜底：FLUTTER_ROOT 来自 flutter-action
+          if [ -n "${FLUTTER_ROOT:-}" ]; then
+            export PATH="$FLUTTER_ROOT/bin:$FLUTTER_ROOT/bin/cache/dart-sdk/bin:$PATH"
+          fi
+          flutter --version
+          flutter pub get
 
       - name: 构建 release APK（分架构）
         working-directory: source
@@ -212,11 +222,17 @@ jobs:
           channel: stable
           flutter-version: 3.50.3
           cache: true
-          cache-path: source
 
       - name: 获取依赖
         working-directory: source
-        run: flutter pub get
+        shell: bash
+        run: |
+          # PATH 兜底：FLUTTER_ROOT 来自 flutter-action
+          if [ -n "${FLUTTER_ROOT:-}" ]; then
+            export PATH="$FLUTTER_ROOT/bin:$FLUTTER_ROOT/bin/cache/dart-sdk/bin:$PATH"
+          fi
+          flutter --version
+          flutter pub get
 
       - name: 构建并打包无签名 ipa
         working-directory: source
