@@ -1,13 +1,15 @@
 name: ClipShare 多平台构建工厂
 
 # =============================================================================
-# 用法：把这个仓库里 .github/workflows/build-multiplatform.yml 放进你的空仓库，
-# 到 Actions 页手动 Run workflow，勾选要构建的平台即可。
+# 用法：把本文件放进你的空仓库 .github/workflows/ 目录，到 Actions 页手动
+#       Run workflow，勾选要构建的平台即可。
 #
 # 关键设计：
-#  - 源码来自作者的公开仓库（只读 checkout），因此不需要你对作者仓库有写权限。
-#  - 构建产物上传为「本仓库」的 artifact；勾选 create_release 还会发布到「本仓库」的 Release。
+#  - 源码用 actions/checkout 的 repository/ref 直接拉作者的公开仓库到【根目录】，
+#    构建步骤与脚本调用方式与作者原始 CI 完全一致（不再魔改 fastforge 调用）。
+#    只读 checkout 公开仓库，不需要你对作者仓库有写权限。
 #  - 4 个平台 job 相互独立，任意多选；未勾选的自动跳过，失败的不拖累其它平台。
+#  - 产物上传为「本仓库」的 artifact；勾选 create_release 还会发到本仓库 Release。
 # =============================================================================
 
 on:
@@ -54,237 +56,231 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Windows：fastforge 打 exe 安装包，另把 runner/Release 压成便携 zip
+  # Windows：完全照搬作者 build-windows.yml
+  #   checkout 到根目录 → InnoSetup → Flutter 3.50.3 → dart pub global activate
+  #   → 调仓库自带 scripts/build_windows_exe.bat（内部为裸 fastforge package）
   # ---------------------------------------------------------------------------
   build-windows:
     if: ${{ inputs.build_windows }}
     runs-on: windows-2022
-    timeout-minutes: 90
     steps:
-      - name: Checkout 源码（只读）
+      - name: Checkout 作者源码
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.source_repo }}
           ref: ${{ inputs.source_ref }}
-          path: source
-          submodules: recursive
+          fetch-depth: 1
 
-      - name: 开启 Git 长路径
+      - name: Enable Git long paths
         run: git config --system core.longpaths true
 
-      - name: 安装 Inno Setup
+      - name: Install InnoSetup
         uses: crazy-max/ghaction-chocolatey@v2
         with:
           args: install innosetup -y --no-progress
 
-      - name: 安装 Flutter 3.50.3
+      - name: Setup Flutter 3.50.3
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: 3.50.3
           cache: true
-          # 只缓存 SDK、不缓存 pub 依赖：损坏的全局包 shim 被 pub-cache 恢复后会反复报
-          # "Could not find bin\fastforge.dart"，关闭它确保每次都是干净的 pub 环境
-          pub-cache: false
 
-      - name: 安装中文语言包并打 exe 包
-        working-directory: source
+      - name: Build with fastforge（作者原版方式）
         shell: pwsh
         run: |
-          # PATH 兜底：用 flutter-action 暴露的 FLUTTER_ROOT 显式定位 flutter/dart
-          if ($env:FLUTTER_ROOT) {
-            $env:PATH = "$env:FLUTTER_ROOT\bin;$env:FLUTTER_ROOT\bin\cache\dart-sdk\bin;$env:PATH"
-          }
           Write-Host "FLUTTER_ROOT=$env:FLUTTER_ROOT"
           flutter --version
           dart --version
+          # 作者原版：复制中文语言包
           copy ".\windows\packaging\exe\ChineseSimplified.isl" "C:\Program Files (x86)\Inno Setup 6\Languages\ChineseSimplified.isl"
-          # 1) 清掉任何残留的 fastforge shim（Windows 上 shim 生成失败会留下坏状态）
-          dart pub global deactivate fastforge 2>$null
-          # 2) 激活：即便 shim 生成阶段报错（包其实已装好），也不让它中断流程
-          #    用 cmd /c 隔离退出码，避免 PWsh 因外部命令非 0 直接终止
-          cmd /c "dart pub global activate fastforge"
-          Write-Host "activate exit code = $LASTEXITCODE"
-          dart pub global list
-          # 3) 用 global run 直接执行包入口 bin/main.dart，绕开损坏的 shim
-          dart pub global run fastforge package --platform windows --targets exe
-          if ($LASTEXITCODE -ne 0) { throw "fastforge package 失败, exit=$LASTEXITCODE" }
+          # 作者原版：dart pub global activate fastforge（裸 dart，官方 CI 验证可用）
+          dart pub global activate fastforge
+          # 作者原版：调用仓库自带脚本，脚本内部执行 fastforge package
+          cd scripts
+          ./build_windows_exe.bat
+          cd ../
 
-      - name: 整理产物（exe + zip）
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem -Path source/dist -Recurse -Filter *.exe | Select-Object -First 1
-          if (-not $exe) { Write-Error "dist 下未找到 exe"; exit 1 }
-          $releasePath = "source/build/windows/x64/runner/Release"
-          if (-not (Test-Path $releasePath)) { Write-Error "未找到 Release 目录: $releasePath"; exit 1 }
+          # 作者原版：整理产物
+          $exe = Get-ChildItem -Path dist -Recurse -Filter *.exe | Select-Object -First 1
+          if (-not $exe) { Write-Error "No exe found under dist/**"; exit 1 }
           $zipName = "$($exe.BaseName).zip"
+          $releasePath = "build/windows/x64/runner/Release"
+          if (-not (Test-Path $releasePath)) { Write-Error "Release path not found: $releasePath"; exit 1 }
           Compress-Archive -Path "$releasePath\*" -DestinationPath $zipName -Force
+          Write-Host "Zip created: $zipName"
           New-Item -ItemType Directory -Path output -Force | Out-Null
           Copy-Item $exe.FullName output/
           Copy-Item $zipName output/
+          Write-Host "Output files:"
           Get-ChildItem output
 
-      - name: 上传 Windows 产物
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: windows-build
+          name: windows-package
           path: output/*
           overwrite: true
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # Android：release 分架构 APK。
-  # 签名优先用 secrets（ANDROID_KEY_PROPERTIES_BASE64 / ANDROID_JKS_BASE64），
-  # 未提供则在 CI 现场生成一次性 keystore，保证开箱即构建。
+  # Android：完全照搬作者 build-android.yml（含 scripts/build_apk.bat）
+  #   签名：优先用本仓库 Secret 注入的正式签名；未提供则生成一次性 keystore 兜底。
   # ---------------------------------------------------------------------------
   build-android:
     if: ${{ inputs.build_android }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    runs-on: windows-latest
     steps:
-      - name: Checkout 源码（只读）
+      - name: Checkout 作者源码
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.source_repo }}
           ref: ${{ inputs.source_ref }}
-          path: source
           submodules: recursive
 
-      - name: 安装 JDK 17
+      - name: Enable Git long paths
+        run: git config --system core.longpaths true
+
+      - name: Setup Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.3
+          cache: true
+
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: 安装 Flutter 3.50.3
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: 3.50.3
-          cache: true
-
-      - name: 配置 Android 签名
-        working-directory: source
+      - name: Restore keystore（有 Secret 用正式签名，否则临时签名）
         shell: bash
-        env:
-          KP_B64: ${{ secrets.ANDROID_KEY_PROPERTIES_BASE64 }}
-          JKS_B64: ${{ secrets.ANDROID_JKS_BASE64 }}
         run: |
-          if [ -n "$KP_B64" ] && [ -n "$JKS_B64" ]; then
-            echo "使用仓库 secrets 中的正式签名"
-            echo "$KP_B64" | base64 --decode > android/key.properties
-            echo "$JKS_B64" | base64 --decode > android/app/clipshare.jks
+          if [ -n "$ANDROID_KEY_PROPERTIES_BASE64" ] && [ -n "$ANDROID_JKS_BASE64" ]; then
+            echo "检测到签名 Secret，使用正式签名"
+            echo "$ANDROID_KEY_PROPERTIES_BASE64" | base64 --decode > android/key.properties
+            echo "$ANDROID_JKS_BASE64" | base64 --decode > android/app/clipshare.jks
           else
-            echo "未提供签名 secrets，生成一次性 keystore（仅用于验证构建，不可覆盖安装正式版）"
-            keytool -genkeypair -v \
-              -keystore android/app/clipshare.jks \
+            echo "未提供签名 Secret，生成一次性 keystore（仅测试，不能覆盖正式版）"
+            keytool -genkeypair -v -keystore android/app/clipshare.jks \
               -keyalg RSA -keysize 2048 -validity 10000 -alias clipshare \
               -storepass clipshare123 -keypass clipshare123 \
-              -dname "CN=ClipShare, OU=ClipShare, O=ClipShare, L=Unknown, S=Unknown, C=CN" >/dev/null 2>&1
-            cat > android/key.properties <<EOF
-          storePassword=clipshare123
-          keyPassword=clipshare123
-          keyAlias=clipshare
-          storeFile=$(pwd)/android/app/clipshare.jks
-          EOF
+              -dname "CN=ClipShare, OU=ClipShare, O=ClipShare, L=Unknown, S=Unknown, C=CN" 2>&1 | tail -2
+            STOREFILE="$(cygpath -m "$PWD/android/app/clipshare.jks")"
+            printf 'storePassword=clipshare123\nkeyPassword=clipshare123\nkeyAlias=clipshare\nstoreFile=%s\n' "$STOREFILE" > android/key.properties
           fi
+          echo "key.properties 已就绪"
+          grep -v 'Password' android/key.properties
+        env:
+          ANDROID_KEY_PROPERTIES_BASE64: ${{ secrets.ANDROID_KEY_PROPERTIES_BASE64 }}
+          ANDROID_JKS_BASE64: ${{ secrets.ANDROID_JKS_BASE64 }}
 
-      - name: 获取依赖
-        working-directory: source
-        shell: bash
+      - name: Build APK（作者脚本）
+        shell: pwsh
         run: |
-          # PATH 兜底：FLUTTER_ROOT 来自 flutter-action
-          if [ -n "${FLUTTER_ROOT:-}" ]; then
-            export PATH="$FLUTTER_ROOT/bin:$FLUTTER_ROOT/bin/cache/dart-sdk/bin:$PATH"
-          fi
-          flutter --version
-          flutter pub get
+          cd scripts
+          ./build_apk.bat
+          cd ..
 
-      - name: 构建 release APK（分架构）
-        working-directory: source
-        run: flutter build apk --release --target-platform android-arm,android-arm64,android-x64 --split-per-abi
+      - name: Prepare APK artifact
+        shell: pwsh
+        run: |
+          $apkDir = "build/app/outputs/apk/release"
+          if (-not (Test-Path $apkDir)) { Write-Error "APK directory not found: $apkDir"; exit 1 }
+          $apks = Get-ChildItem $apkDir -Filter *.apk
+          if (-not $apks -or $apks.Count -eq 0) { Write-Error "No APK found in $apkDir"; exit 1 }
+          Write-Host "Found $($apks.Count) APK(s)"
+          New-Item -ItemType Directory -Path upload -Force | Out-Null
+          Copy-Item $apks.FullName upload/ -Force
+          Get-ChildItem upload
 
-      - name: 上传 Android 产物
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: source/build/app/outputs/flutter-apk/*.apk
+          path: upload/*.apk
           overwrite: true
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # iOS：无签名 ipa（CFBundle 需 --no-codesign），macOS runner 上打包
+  # iOS：完全照搬作者 build-ios-nosign.yml（含 scripts/build_ios_nosign.sh）
   # ---------------------------------------------------------------------------
   build-ios:
     if: ${{ inputs.build_ios }}
     runs-on: macos-15
-    timeout-minutes: 90
     steps:
-      - name: Checkout 源码（只读）
+      - name: Verify Xcode
+        run: |
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Checkout 作者源码
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.source_repo }}
           ref: ${{ inputs.source_ref }}
-          path: source
           submodules: recursive
 
-      - name: 安装 Flutter 3.50.3
+      - name: Setup Flutter 3.50.3
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: 3.50.3
           cache: true
 
-      - name: 获取依赖
-        working-directory: source
-        shell: bash
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build & Package ipa（作者脚本）
         run: |
-          # PATH 兜底：FLUTTER_ROOT 来自 flutter-action
-          if [ -n "${FLUTTER_ROOT:-}" ]; then
-            export PATH="$FLUTTER_ROOT/bin:$FLUTTER_ROOT/bin/cache/dart-sdk/bin:$PATH"
+          cd scripts
+          chmod +x build_ios_nosign.sh
+          ./build_ios_nosign.sh
+        shell: bash
+
+      - name: Find and Upload IPA artifact
+        run: |
+          IPA_FILE=$(find build/ios/iphoneos -name "*.ipa" -type f | head -1)
+          if [ -n "$IPA_FILE" ]; then
+            echo "Found ipa file: $IPA_FILE"
+            mkdir -p upload
+            cp "$IPA_FILE" upload/
+          else
+            echo "No IPA file found"
+            exit 1
           fi
-          flutter --version
-          flutter pub get
-
-      - name: 构建并打包无签名 ipa
-        working-directory: source
         shell: bash
-        run: |
-          set -e
-          version=$(awk '/^version:/ {print $2; exit}' pubspec.yaml)
-          ver=${version%%+*}; num=${version##*+}
-          flutter build ios --release --no-codesign
-          path=build/ios/iphoneos
-          mkdir -p "$path/Payload"
-          cp -r "$path/Runner.app" "$path/Payload/"
-          ( cd "$path" && zip -qr "clipshare-$ver+$num-nosign.ipa" Payload )
-          mkdir -p ../output
-          cp "$path"/*.ipa ../output/
 
-      - name: 上传 iOS 产物
+      - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ios-nosign
-          path: output/*.ipa
+          name: clipshare-ipa
+          path: upload/*.ipa
           overwrite: true
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # Linux：ubuntu 22.04 基座产出 deb / rpm / AppImage
+  # Linux：完全照搬作者 build-linux.yml
+  #   ubuntu:22.04 容器（GLIBC 2.35）→ 依赖 → checkout 到根目录 → wayland 修复
+  #   → 手动 Flutter 3.50.3 → dart pub global activate fastforge → 裸 fastforge package
+  #   → AppImage（作者内联脚本）
   # ---------------------------------------------------------------------------
   build-linux:
     if: ${{ inputs.build_linux }}
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
-    timeout-minutes: 90
+    env:
+      FLUTTER_VERSION: 3.50.3
     steps:
-      - name: 核对构建环境
+      - name: Verify build environment
         run: |
           cat /etc/os-release
           ldd --version | head -1
+          uname -a
 
-      - name: 安装 Linux 依赖
+      - name: Install Linux dependencies
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y \
@@ -299,103 +295,134 @@ jobs:
             fuse libfuse-dev libnotify-dev
           ldconfig
 
-      - name: Checkout 源码（只读）
+      - name: Checkout 作者源码
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.source_repo }}
           ref: ${{ inputs.source_ref }}
-          path: source
           submodules: false
 
-      - name: 修复 wayland-protocols（clipshare_clipboard_listener 需要 1.41 的协议文件）
+      - name: Apply CI build fixes（wayland-protocols 1.41）
         run: |
           set -e
           cd /tmp
-          curl -fsSL -o wp141.deb \
+          curl -fsSL -o wayland-protocols-1.41.deb \
             "http://archive.ubuntu.com/ubuntu/pool/main/w/wayland-protocols/wayland-protocols_1.41-1_all.deb"
-          rm -rf /tmp/wp141 && mkdir -p /tmp/wp141
-          dpkg-deb -x wp141.deb /tmp/wp141
+          rm -rf /tmp/wp141
+          mkdir -p /tmp/wp141
+          dpkg-deb -x wayland-protocols-1.41.deb /tmp/wp141
           cp -a /tmp/wp141/usr/share/wayland-protocols/. /usr/share/wayland-protocols/
+          ls -la /usr/share/wayland-protocols/staging/ext-data-control/
 
-      - name: 安装 Flutter 3.50.3
+      - name: Setup Flutter
         run: |
-          git clone --depth 1 --branch 3.50.3 https://github.com/flutter/flutter.git /opt/flutter
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git /opt/flutter
           git config --global --add safe.directory /opt/flutter
           echo "/opt/flutter/bin" >> "$GITHUB_PATH"
           /opt/flutter/bin/flutter --version
           /opt/flutter/bin/flutter config --enable-linux-desktop
 
-      - name: 安装 fastforge
-        shell: bash
+      - name: Install dependencies for Fastforge
         run: |
-          # 确保 dart 在 PATH（手动 clone 的 Flutter，dart 位于 cache/dart-sdk/bin）
-          export PATH="/opt/flutter/bin:/opt/flutter/bin/cache/dart-sdk/bin:$PATH"
-          dart --version
-          # flutter pub global activate 有入口解析 bug，改用 dart pub global
           dart pub global activate fastforge
-          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.pub-cache/bin" >> $GITHUB_PATH
           "$HOME/.pub-cache/bin/fastforge" --version
 
-      - name: 获取依赖并构建 release
-        working-directory: source
-        shell: bash
-        run: |
-          flutter pub get
-          flutter build linux --release
+      - name: Flutter pub get
+        run: flutter pub get
 
-      - name: 打 deb / rpm 包
-        working-directory: source
-        shell: bash
+      - name: Build Linux release
+        run: flutter build linux --release
+
+      - name: Package deb/rpm with Fastforge
         run: |
           fastforge package --platform linux --targets deb,rpm
-          mkdir -p ../output
-          find dist -name "*.deb" -exec cp {} ../output/ \;
-          find dist -name "*.rpm" -exec cp {} ../output/ \;
+          mkdir -p output
+          find dist -name "*.deb" -exec cp {} output/ \;
+          find dist -name "*.rpm" -exec cp {} output/ \;
 
-      - name: 打 AppImage 包
+      - name: Package AppImage
         shell: bash
         run: |
           set -euo pipefail
-          version=$(awk '/^version:/ {print $2; exit}' source/pubspec.yaml)
-          arch=$(uname -m)
-          bundle_dir="source/build/linux/x64/release/bundle"
-          [ -x "${bundle_dir}/clipshare" ] || { echo "未找到 Linux 可执行文件" >&2; exit 1; }
-          appdir=AppDir
-          rm -rf "$appdir" && mkdir -p "$appdir/lib"
-          cp -a "${bundle_dir}/." "$appdir/"
-          for so in \
-            libkeybinder-3.0.so.0 libayatana-appindicator3.so.1 \
-            libayatana-indicator3.so.7 libayatana-ido3-0.4.so.0 \
-            libdbusmenu-glib.so.4 libdbusmenu-gtk3.so.4 libXtst.so.6; do
-            p=$(ldconfig -p | awk -v n="$so" '$1==n {print $NF; exit}')
-            [ -n "$p" ] && cp -L "$p" "$appdir/lib/$so"
+
+          version="$(awk '/^version:/ {print $2; exit}' pubspec.yaml)"
+          arch="$(uname -m)"
+          bundle_dir="build/linux/x64/release/bundle"
+
+          if [[ ! -x "${bundle_dir}/clipshare" ]]; then
+            echo "Linux release binary not found: ${bundle_dir}/clipshare" >&2
+            exit 1
+          fi
+
+          app_name="ClipShare"
+          appimage_name="clipshare-${version}-linux.AppImage"
+          appdir="AppDir"
+
+          rm -rf "${appdir}"
+          mkdir -p output "${appdir}"
+
+          cp -a "${bundle_dir}/." "${appdir}/"
+
+          runtime_libs=(
+            "libkeybinder-3.0.so.0"
+            "libayatana-appindicator3.so.1"
+            "libayatana-indicator3.so.7"
+            "libayatana-ido3-0.4.so.0"
+            "libdbusmenu-glib.so.4"
+            "libdbusmenu-gtk3.so.4"
+            "libXtst.so.6"
+          )
+
+          mkdir -p "${appdir}/lib"
+          for soname in "${runtime_libs[@]}"; do
+            if [[ -f "${appdir}/lib/${soname}" ]]; then
+              continue
+            fi
+            lib_path="$(ldconfig -p | awk -v name="${soname}" '$1 == name { print $NF; exit }')"
+            if [[ -n "${lib_path}" && -f "${lib_path}" ]]; then
+              cp -L "${lib_path}" "${appdir}/lib/${soname}"
+            else
+              echo "Warning: runtime library not found: ${soname}" >&2
+            fi
           done
-          cat > "$appdir/AppRun" <<'APPRUN'
+
+          cat > "${appdir}/AppRun" << 'APPRUNEOF'
           #!/bin/bash
           HERE="$(dirname "$(readlink -f "$0")")"
-          export LD_LIBRARY_PATH="$HERE/lib:${LD_LIBRARY_PATH}"
-          exec "$HERE/clipshare" "$@"
-          APPRUN
-          chmod +x "$appdir/AppRun"
-          cat > "$appdir/ClipShare.desktop" <<DESKTOP
+          export LD_LIBRARY_PATH="${HERE}/lib:${LD_LIBRARY_PATH}"
+          exec "${HERE}/clipshare" "$@"
+          APPRUNEOF
+          chmod +x "${appdir}/AppRun"
+
+          cat > "${appdir}/${app_name}.desktop" << DESKTOPEOF
           [Desktop Entry]
-          Name=ClipShare
+          Name=${app_name}
           Comment=Clipboard sharing tool
           Exec=clipshare
           Icon=clipshare
           Type=Application
           Categories=Utility;
           Terminal=false
-          DESKTOP
-          [ -f source/assets/images/logo/logo.png ] && cp source/assets/images/logo/logo.png "$appdir/clipshare.png"
+          DESKTOPEOF
+
+          if [[ -f assets/images/logo/logo.png ]]; then
+            cp assets/images/logo/logo.png "${appdir}/clipshare.png"
+          fi
+
           curl -L -o appimagetool \
             "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-${arch}.AppImage"
           chmod +x appimagetool
-          export APPIMAGE_EXTRACT_AND_RUN=1
-          ./appimagetool "$appdir" "output/clipshare-${version}-linux.AppImage"
-          ls -la output/
 
-      - name: 上传 Linux 产物
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          ./appimagetool "${appdir}" "output/${appimage_name}"
+
+          echo "AppImage created: output/${appimage_name}"
+
+      - name: Show output packages
+        run: ls -la output/
+
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-package
