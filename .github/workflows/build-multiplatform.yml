@@ -45,10 +45,15 @@ on:
         required: false
         default: false
         type: boolean
-      create_release:
-        description: '把本次所有产物发布到本仓库的 Release'
+      build_macos:
+        description: '构建 macOS（dmg，默认不勾选）'
         required: false
         default: false
+        type: boolean
+      create_release:
+        description: '把本次构建成品发布到本仓库的 Release（仅成品，不发行源码）'
+        required: false
+        default: true
         type: boolean
 
 permissions:
@@ -176,6 +181,21 @@ jobs:
           ANDROID_KEY_PROPERTIES_BASE64: ${{ secrets.ANDROID_KEY_PROPERTIES_BASE64 }}
           ANDROID_JKS_BASE64: ${{ secrets.ANDROID_JKS_BASE64 }}
 
+      - name: Install required NDK 28.0.13004108
+        shell: bash
+        run: |
+          # zip_flutter 插件硬编码 ndkVersion "28.0.13004108"，
+          # windows runner 上 AGP 自动下载该 NDK 常失败，这里显式预装。
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "ANDROID SDK: $SDK"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -name sdkmanager.bat 2>/dev/null | sort | tail -1)"
+          if [ -z "$SDKMANAGER" ]; then echo "未找到 sdkmanager.bat"; exit 1; fi
+          echo "sdkmanager=$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;28.0.13004108"
+          echo "已安装 NDK:"
+          ls "$SDK/ndk"
+
       - name: Build APK（作者脚本）
         shell: pwsh
         run: |
@@ -210,6 +230,13 @@ jobs:
     if: ${{ inputs.build_ios }}
     runs-on: macos-15
     steps:
+      - name: Select Xcode 26.1.1
+        # device_info_plus 13.3.0 使用 @available(iOS 26.1, *) 的 isiOSAppOnVision，
+        # 需 iOS 26.1 SDK（macos-15 默认 Xcode 16.4 无此 selector，编译报错）。
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.1.1'
+
       - name: Verify Xcode
         run: |
           xcode-select -p
@@ -431,11 +458,87 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------------
-  # 可选：把本次所有平台的产物发布到「本仓库」的 Release
+  # macOS：完全照搬作者 build-macos.yml（含 scripts/build_macos.sh）
+  #   默认不勾选（build_macos: false）
+  # ---------------------------------------------------------------------------
+  build-macos:
+    if: ${{ inputs.build_macos }}
+    runs-on: macos-15
+    steps:
+      - name: Select Xcode 26.1.1
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.1.1'
+
+      - name: Verify Xcode
+        run: |
+          xcode-select -p
+          xcodebuild -version
+
+      - name: Checkout 作者源码
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          submodules: recursive
+
+      - name: Setup Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.50.3
+          cache: true
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies for Fastforge
+        shell: bash
+        run: |
+          npm install -g appdmg
+          dart pub global activate fastforge
+          echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+          fastforge --version
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Build & Package DMG（作者脚本）
+        shell: bash
+        run: |
+          cd scripts
+          chmod +x build_macos.sh
+          ./build_macos.sh
+
+      - name: Find and Upload DMG artifact
+        shell: bash
+        run: |
+          DMG_FILE=$(find dist -name "*.dmg" -type f | head -1)
+          if [ -n "$DMG_FILE" ]; then
+            echo "Found DMG file: $DMG_FILE"
+            mkdir -p upload
+            cp "$DMG_FILE" upload/
+          else
+            echo "No DMG file found"
+            exit 1
+          fi
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: upload/*.dmg
+          overwrite: true
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # 可选：把本次所有平台的产物发布到「本仓库」的 Release（仅成品，不发行源码）
   # ---------------------------------------------------------------------------
   create-release:
     if: ${{ always() && inputs.create_release }}
-    needs: [build-windows, build-android, build-ios, build-linux]
+    needs: [build-windows, build-android, build-ios, build-linux, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -446,7 +549,19 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: 发布 Release
+      - name: 检查是否有构建成品
+        id: check
+        run: |
+          if [ -z "$(find artifacts -type f 2>/dev/null | head -1)" ]; then
+            echo "has_files=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::本次没有构建成品，跳过 Release 发布"
+          else
+            echo "has_files=true" >> "$GITHUB_OUTPUT"
+            find artifacts -type f -exec ls -lh {} \;
+          fi
+
+      - name: 发布 Release（仅成品，不发行源码）
+        if: ${{ steps.check.outputs.has_files == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: clipshare-${{ inputs.source_ref }}-${{ github.run_number }}
