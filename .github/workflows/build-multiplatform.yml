@@ -181,20 +181,48 @@ jobs:
           ANDROID_KEY_PROPERTIES_BASE64: ${{ secrets.ANDROID_KEY_PROPERTIES_BASE64 }}
           ANDROID_JKS_BASE64: ${{ secrets.ANDROID_JKS_BASE64 }}
 
-      - name: Install required NDK 28.0.13004108
+      - name: 预装 Android SDK 组件（NDK / platforms / build-tools）
         shell: bash
         run: |
-          # zip_flutter 插件硬编码 ndkVersion "28.0.13004108"，
-          # windows runner 上 AGP 自动下载该 NDK 常失败，这里显式预装。
+          # 各插件硬编码了不同的 SDK 组件版本，windows runner 上 AGP 自动下载常失败：
+          #   zip_flutter        -> ndk 28.0.13004108, compileSdk 33
+          #   super_native_extensions -> platforms;android-31
+          #   Flutter 3.50.3     -> ndk 28.2.13676358, compileSdk/targetSdk 36
+          # 这里一次性装齐并接受许可，避免构建中途逐个报错。
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           echo "ANDROID SDK: $SDK"
           SDKMANAGER="$(find "$SDK/cmdline-tools" -name sdkmanager.bat 2>/dev/null | sort | tail -1)"
           if [ -z "$SDKMANAGER" ]; then echo "未找到 sdkmanager.bat"; exit 1; fi
           echo "sdkmanager=$SDKMANAGER"
-          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" "ndk;28.0.13004108"
+
+          # 追加 SDK 许可（不覆盖 runner 已接受的许可），避免自动安装被 license 拦截
+          mkdir -p "$SDK/licenses"
+          cat >> "$SDK/licenses/android-sdk-license" << 'LICENSE_EOF'
+
+          8933bad161af4178b1185d1a37fbf41ea5269c55
+          d56f5187479451eabf01fb78af6dfcb131a6481e
+          24333f8a63b6825ea9c5514f83c2829b004d1fee
+          LICENSE_EOF
+          cat >> "$SDK/licenses/android-sdk-preview-license" << 'LICENSE_EOF'
+
+          84831b9409646a918e30573bab4c9c91346d8abd
+          LICENSE_EOF
+
+          "$SDKMANAGER" \
+            "ndk;28.0.13004108" \
+            "ndk;28.2.13676358" \
+            "platforms;android-31" \
+            "platforms;android-33" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "build-tools;36.0.0"
           echo "已安装 NDK:"
           ls "$SDK/ndk"
+          echo "已安装 platforms:"
+          ls "$SDK/platforms"
 
       - name: Build APK（作者脚本）
         shell: pwsh
